@@ -53,6 +53,8 @@ class VoxCPM2Runner(BaseModelRunner):
     def init_model(self, model_config: VoxCPM2Config, model_path: str):
         self.model = VoxCPM2Model(model_config, self.inference_timesteps, lora_config=self.lora_config)
         load_model(self.model, model_path)
+        if os.environ.get("NANOVLLM_COMPILE_DIT") == "1":
+            self._compile_diffusion_transformer()
 
         torch.set_default_dtype(torch.float32)
         self.vae = AudioVAEV2(config=model_config.audio_vae_config)
@@ -69,6 +71,16 @@ class VoxCPM2Runner(BaseModelRunner):
             if hasattr(module, "weight_g"):
                 remove_weight_norm(module)
         self.vae.decoder.to(dtype=self.vae_dtype)
+
+    def _compile_diffusion_transformer(self) -> None:
+        """Opt-in (NANOVLLM_COMPILE_DIT=1): torch.compile only the LocDiT estimator, which runs once per
+        flow-matching step. Each batch-size bucket gets its own static graph, so the dynamo cache limit
+        is raised to hold one entry per bucket. Startup is several minutes longer."""
+        import torch._dynamo as dynamo  # aliased so the module-level name `torch` is not rebound locally
+
+        dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, 128)
+        cfm = self.model.feat_decoder
+        cfm.estimator = torch.compile(cfm.estimator, dynamic=False)
 
     def make_dummy_inputs(self, batch_size: int, length: int) -> dict[str, torch.Tensor]:
         return {
