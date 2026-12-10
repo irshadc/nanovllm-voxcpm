@@ -6,7 +6,7 @@
 # Safe to re-run: it reuses the existing venv, model and checkout, and restarts the service.
 #
 # Overrides (environment variables):
-#   REPO_URL, REPO_REF  source to deploy (default: this fork, branch aws-g7-optimizations)
+#   REPO_URL, REPO_REF  source to deploy (default: this fork, branch main)
 #   MODEL_ID            Hugging Face model id (default openbmb/VoxCPM2)
 #   HOST, PORT          service bind address (default 127.0.0.1:8000; use 0.0.0.0 to serve other hosts)
 #   WARMUP_USERS        concurrent users for the warmup pass (default: 35 on G7, 65 on G7e)
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 REPO_URL=${REPO_URL:-https://github.com/irshadc/nanovllm-voxcpm.git}
-REPO_REF=${REPO_REF:-aws-g7-optimizations}
+REPO_REF=${REPO_REF:-main}
 MODEL_ID=${MODEL_ID:-openbmb/VoxCPM2}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8000}
@@ -30,12 +30,14 @@ SERVICE=voxcpm
 SERVICE_USER=voxcpm
 READY_TIMEOUT_S=900  # engine start with the compiled diffusion transformer takes about 4 minutes
 
-PYTHON_VERSION=3.12
-TORCH_INDEX=https://download.pytorch.org/whl/cu128
-TORCH_VERSION=2.8.0
-TORCHCODEC_VERSION=0.7.0
-FLASH_ATTN_VERSION=2.8.3.post2
-FLASH_ATTN_WHEEL=https://github.com/Dao-AILab/flash-attention/releases/download/v${FLASH_ATTN_VERSION}/flash_attn-${FLASH_ATTN_VERSION}+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+PYTHON_VERSION=3.14
+TORCH_INDEX=https://download.pytorch.org/whl/cu132
+TORCH_VERSION=2.15.0
+TORCHAUDIO_VERSION=2.11.1  # latest torchaudio (no 2.15 release); the PyPI wheel needs torch>=2.11, decodes through torchcodec
+TORCHCODEC_VERSION=0.17.0
+FLASH_ATTN_VERSION=2.8.3
+# No official flash-attn wheel exists for torch 2.15; this one is built by mjun0812/flash-attention-prebuild-wheels.
+FLASH_ATTN_WHEEL=https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v1.5.0/flash_attn-${FLASH_ATTN_VERSION}+cu132torch2.15-cp314-cp314-linux_x86_64.whl
 
 log() { echo "[voxcpm-deploy $(date -u +%H:%M:%S)] $*"; }
 
@@ -68,18 +70,18 @@ else
   git clone --quiet --branch "$REPO_REF" "$REPO_URL" "$REPO_DIR"
 fi
 
-log "installing Python $PYTHON_VERSION, torch $TORCH_VERSION (CUDA 12.8), flash-attn $FLASH_ATTN_VERSION"
+log "installing Python $PYTHON_VERSION, torch $TORCH_VERSION (CUDA 13.2), flash-attn $FLASH_ATTN_VERSION"
 [ -x "$VENV/bin/python" ] || uv venv --quiet --python "$PYTHON_VERSION" "$VENV"
 PY=$VENV/bin/python
 CONSTRAINTS=$INSTALL_DIR/constraints.txt
 cat > "$CONSTRAINTS" << EOF
 torch==$TORCH_VERSION
-torchaudio==$TORCH_VERSION
+torchaudio==$TORCHAUDIO_VERSION
 torchcodec==$TORCHCODEC_VERSION
 flash-attn==$FLASH_ATTN_VERSION
 EOF
-uv pip install --quiet --python "$PY" "torch==$TORCH_VERSION" "torchaudio==$TORCH_VERSION" --index-url "$TORCH_INDEX"
-uv pip install --quiet --python "$PY" "$FLASH_ATTN_WHEEL" "torchcodec==$TORCHCODEC_VERSION"
+uv pip install --quiet --python "$PY" "torch==$TORCH_VERSION" "torchcodec==$TORCHCODEC_VERSION" --index-url "$TORCH_INDEX"
+uv pip install --quiet --python "$PY" "$FLASH_ATTN_WHEEL" "torchaudio==$TORCHAUDIO_VERSION"
 uv pip install --quiet --python "$PY" -c "$CONSTRAINTS" -e "$REPO_DIR" -e "$REPO_DIR/deployment"
 "$PY" -c "import torch, flash_attn; assert torch.cuda.is_available(); print('torch', torch.__version__, 'flash_attn', flash_attn.__version__)"
 

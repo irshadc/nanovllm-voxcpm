@@ -23,10 +23,10 @@ With none of these variables set, the engine behaves exactly as upstream.
 | Item | Version |
 |---|---|
 | AMI | AWS Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu) |
-| Python | 3.12 |
-| PyTorch / torchaudio | 2.8.0, CUDA 12.8 wheels |
-| flash-attn | 2.8.3.post2 prebuilt wheel (`cu12torch2.8cxx11abiTRUE`) |
-| torchcodec | 0.7.0 (the release that matches torch 2.8) |
+| Python | 3.14 |
+| PyTorch / torchaudio | 2.15.0, CUDA 13.2 wheels / 2.11.1 (latest torchaudio) |
+| flash-attn | 2.8.3 prebuilt wheel (`cu132torch2.15`, community build) |
+| torchcodec | 0.17.0 (the release that matches torch 2.15) |
 | Model | `openbmb/VoxCPM2`, 2.29B parameters, BF16 as published |
 
 The prebuilt flash-attn wheel avoids a multi-hour source build on an 8-vCPU instance.
@@ -160,7 +160,7 @@ steps 2–5 applied.
 2. On the instance:
 
 ```bash
-git clone --branch aws-g7-optimizations https://github.com/irshadc/nanovllm-voxcpm.git
+git clone https://github.com/irshadc/nanovllm-voxcpm.git
 sudo ./nanovllm-voxcpm/aws-deployment/deploy.sh
 ```
 
@@ -171,7 +171,7 @@ service as the `voxcpm` systemd unit, warms it up and logs to `/opt/voxcpm/logs/
 |---|---|---|
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Use `HOST=0.0.0.0` to serve other hosts, and restrict the port in your security group |
 | `WARMUP_USERS` | 35 on G7, 65 on G7e | Concurrent users for the warmup pass |
-| `REPO_URL` / `REPO_REF` | this fork / `aws-g7-optimizations` | Source to deploy |
+| `REPO_URL` / `REPO_REF` | this fork / `main` | Source to deploy |
 | `MODEL_ID` | `openbmb/VoxCPM2` | Hugging Face model |
 
 Check it:
@@ -209,4 +209,3 @@ $/1M characters = hourly price ÷ (characters per second × 3600) × 1,000,000.
 | Mix new requests' prefill into the decode step | Moves continuous-traffic throughput (about 130 s of audio per second on G7e) toward the burst peak (about 181) |
 | Steps 6–8 with the repo's own HTTP service and `deploy.sh` | Measured only on the production server above, so `deploy.sh` leaves them off |
 | Keep `TORCHINDUCTOR_CACHE_DIR` across instances | Shorter start and a smaller first-minute spike. `deploy.sh` already keeps it on local disk. |
-| Newer PyTorch and flash-attn | Typically 5–15% |
