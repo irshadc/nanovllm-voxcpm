@@ -23,14 +23,33 @@ With none of these variables set, the engine behaves exactly as upstream.
 | Item | Version |
 |---|---|
 | AMI | AWS Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu) |
-| Python | 3.12 |
-| PyTorch / torchaudio | 2.8.0, CUDA 12.8 wheels |
-| flash-attn | 2.8.3.post2 prebuilt wheel (`cu12torch2.8cxx11abiTRUE`) |
-| torchcodec | 0.7.0 (the release that matches torch 2.8) |
+| NVIDIA driver | 620.70.10 (from the AMI; CUDA 13.2 wheels need a CUDA 13 driver) |
+| Python | 3.14 |
+| PyTorch | 2.15.0, CUDA 13.2 wheels (Triton 3.9.0, cuDNN 9.26) |
+| torchaudio | 2.11.1, the latest release (there is no 2.15); it works with torch 2.11 and later and decodes through torchcodec |
+| flash-attn | 2.8.3 prebuilt wheel `cu132torch2.15` from [mjun0812/flash-attention-prebuild-wheels](https://github.com/mjun0812/flash-attention-prebuild-wheels) |
+| torchcodec | 0.17.0, CUDA 13.2 build |
 | Model | `openbmb/VoxCPM2`, 2.29B parameters, BF16 as published |
 
-The prebuilt flash-attn wheel avoids a multi-hour source build on an 8-vCPU instance.
+The prebuilt flash-attn wheel avoids a multi-hour source build on an 8-vCPU instance. There is no
+official flash-attn wheel for torch 2.15, so this one is community-built.
 `deploy.sh` pins these with a constraints file, so installing the repo can't upgrade them.
+
+Against the earlier stack (Python 3.12, PyTorch 2.8.0 with CUDA 12.8, Triton 3.4.0, flash-attn 2.8.3.post2),
+with the same engine code and settings (steps 2–4 and 6–8), RTF p95 at the same load fell by 10–20% on
+the G7e and 5–10% on the G7. The test was 60 s of closed-loop users added every second, with a 300 ms
+first-audio p95 limit and an RTF p95 limit of 1.0, 44 reference voices and the production server's texts:
+
+| GPU | Users | RTF p95, old / new | First audio p95, old / new | Peak $ per 1M characters, old / new |
+|---|---|---|---|---|
+| G7e | 128 | 0.71 / 0.64 | 139 / 119 ms | $0.315 / $0.292 |
+| G7e | 160 | 1.01 / 0.80 | 132 / 127 ms | |
+| G7 | 64 | 0.85 / 0.79 | 161 / 142 ms | $0.735 (best old run) / $0.659 |
+| G7 | 72 | 1.00 / 0.90 | 200 / 143 ms | |
+
+Fixed-seed audio on the new stack is not byte-identical to the old one, as expected with different
+kernels. Whisper heard the full probe text for every voice tested. These numbers come from the
+production server measured in steps 6–8; `deploy.sh` with this stack has not been run end to end.
 
 | Instance | GPU | GPU memory | On-Demand, us-east-1 |
 |---|---|---|---|
@@ -160,7 +179,7 @@ steps 2–5 applied.
 2. On the instance:
 
 ```bash
-git clone --branch aws-g7-optimizations https://github.com/irshadc/nanovllm-voxcpm.git
+git clone https://github.com/irshadc/nanovllm-voxcpm.git
 sudo ./nanovllm-voxcpm/aws-deployment/deploy.sh
 ```
 
@@ -171,7 +190,7 @@ service as the `voxcpm` systemd unit, warms it up and logs to `/opt/voxcpm/logs/
 |---|---|---|
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Use `HOST=0.0.0.0` to serve other hosts, and restrict the port in your security group |
 | `WARMUP_USERS` | 35 on G7, 65 on G7e | Concurrent users for the warmup pass |
-| `REPO_URL` / `REPO_REF` | this fork / `aws-g7-optimizations` | Source to deploy |
+| `REPO_URL` / `REPO_REF` | this fork / `main` | Source to deploy |
 | `MODEL_ID` | `openbmb/VoxCPM2` | Hugging Face model |
 
 Check it:
@@ -209,4 +228,4 @@ $/1M characters = hourly price ÷ (characters per second × 3600) × 1,000,000.
 | Mix new requests' prefill into the decode step | Moves continuous-traffic throughput (about 130 s of audio per second on G7e) toward the burst peak (about 181) |
 | Steps 6–8 with the repo's own HTTP service and `deploy.sh` | Measured only on the production server above, so `deploy.sh` leaves them off |
 | Keep `TORCHINDUCTOR_CACHE_DIR` across instances | Shorter start and a smaller first-minute spike. `deploy.sh` already keeps it on local disk. |
-| Newer PyTorch and flash-attn | Typically 5–15% |
+| `deploy.sh` end to end on the Python 3.14 / PyTorch 2.15 stack | Measured only on the production server (step 1) |
