@@ -12,8 +12,11 @@ Tuning and a one-script deployment for serving `openbmb/VoxCPM2` with nanovllm-v
 | 3 | Finer CUDA graph batch buckets | `nanovllm_voxcpm/utils/batch_buckets.py` | off, `NANOVLLM_FINE_BUCKETS=1` turns it on |
 | 4 | Compile only the diffusion transformer | `nanovllm_voxcpm/models/voxcpm2/runner.py` | off, `NANOVLLM_COMPILE_DIT=1` turns it on |
 | 5 | Warm up before taking traffic | `deploy.sh` | n/a |
+| 6 | Streaming audio decoder state in one tensor per layer | `nanovllm_voxcpm/layers/streaming_vae.py` | off, `NANOVLLM_SLOT_VAE=1` turns it on |
+| 7 | Decode new requests' prompt contexts in one batch | `nanovllm_voxcpm/layers/streaming_vae.py` | off, `NANOVLLM_BATCH_VAE_CONTEXT=1` turns it on |
+| 8 | Cap requests per prefill step | `nanovllm_voxcpm/engine/scheduler.py` | off, `NANOVLLM_MAX_PREFILL_SEQS=8` turns it on |
 
-With neither variable set, the engine behaves exactly as upstream.
+With none of these variables set, the engine behaves exactly as upstream.
 
 ## 1. Software stack
 
@@ -92,6 +95,41 @@ From the second minute on it was 77–111 ms. `deploy.sh` waits for `/ready`, th
 `benchmark/bench_closed_loop_users.py` against the service for 60 s at the target user count.
 Send production traffic only after that finishes.
 
+## 6–8. Burst starts and the streaming audio decoder
+
+These were measured on a production HTTP server built on this engine, using a reference voice in prompt
+continuation mode (each request prefills about 9 s of reference audio). Steps 3 and 4 were already on.
+Two things limited it:
+
+- **The streaming audio decoder** kept each request's convolution context separately and joined it with
+  a `torch.cat` and a slice per request, per conv layer, on every decode step. The number of small GPU
+  ops grew with the batch. `NANOVLLM_SLOT_VAE=1` keeps each layer's context in one `[slots, C, T]`
+  tensor and reads and writes it with one gather and one scatter per layer.
+- **Burst starts.** When many users start at once, the engine prefilled all of them in one step: 50
+  requests took 480 ms, so all 50 waited that long for first audio. After the burst, first audio p95
+  inside the server was 60–70 ms. `NANOVLLM_MAX_PREFILL_SEQS=8` prefills at most 8 waiting requests per
+  step. `NANOVLLM_BATCH_VAE_CONTEXT=1` sets up the decoder state of the requests in one prefill as one
+  batch instead of one at a time, which cut an 8-request prefill from 70–87 ms to 42–62 ms.
+
+| G7e | Before | After step 6 | After steps 6–8 |
+|---|---|---|---|
+| Decode step, 50 requests | 46.6 ms | 41.1 ms | 41.2 ms |
+| Audio seconds per second, 50 users | 112 | 126 | 126 |
+| First audio p95, 30 / 40 / 50 users | 412 / 586 / 752 ms | 389 / 530 / 714 ms | 201 / 326 / 452 ms |
+
+| G7 | Before | After steps 6–8 |
+|---|---|---|
+| First audio p95, 15 / 20 / 25 users | 330 / 444 / 554 ms | 212 / 309 / 335 ms |
+
+(40 s levels, each level starting with every user at once.) With 60 s levels after a 60 s, 40-user
+warmup, the G7e passed 40 users (first audio p95 285 ms, RTF p95 0.32, 608 requests a minute, about
+$0.475 per 1M characters), and the G7 passed 25 users (288 ms, 0.41, 305 a minute, about $0.71).
+
+Quality: a fixed-seed request decoded alone gave byte-identical audio with steps 6–8 on and off, on both
+GPUs. Step 6 is exact. Step 7 only changes the batch size the same convolutions run at, which can change
+rounding, as batching already does; `tests/unit/test_streaming_vae.py` checks both against the
+per-request path. Step 8 only changes when requests are prefilled.
+
 ## Results and price
 
 Method: closed-loop users, each sending its next request as soon as the last one finishes, with
@@ -169,5 +207,6 @@ $/1M characters = hourly price ÷ (characters per second × 3600) × 1,000,000.
 |---|---|
 | Cache each speaker's prefill KV once per speaker | Recovers part of the reference-voice drop (G7e 65 → 50 users). The prefix cache works in 256-token blocks, and a short reference clip never fills one. |
 | Mix new requests' prefill into the decode step | Moves continuous-traffic throughput (about 130 s of audio per second on G7e) toward the burst peak (about 181) |
+| Steps 6–8 with the repo's own HTTP service and `deploy.sh` | Measured only on the production server above, so `deploy.sh` leaves them off |
 | Keep `TORCHINDUCTOR_CACHE_DIR` across instances | Shorter start and a smaller first-minute spike. `deploy.sh` already keeps it on local disk. |
 | Newer PyTorch and flash-attn | Typically 5–15% |

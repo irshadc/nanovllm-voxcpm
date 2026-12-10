@@ -60,11 +60,18 @@ returned sequences via the model runner. Model-specific postprocessing sets
 :meth:`Scheduler.finish` to deallocate KV resources and remove the request.
 """
 
+import os
 from collections import deque
 
 from nanovllm_voxcpm.config import Config
 from nanovllm_voxcpm.engine.sequence import Sequence, SequenceStatus
 from nanovllm_voxcpm.engine.block_manager import BlockManager
+
+
+# Opt-in (NANOVLLM_MAX_PREFILL_SEQS=<n>): prefill at most n waiting requests per step. A burst of
+# arrivals is then prefilled in several short steps, so the first of them get audio sooner instead of
+# all waiting for one long prefill. 0 = no cap (default behaviour).
+MAX_PREFILL_SEQS = int(os.environ.get("NANOVLLM_MAX_PREFILL_SEQS", "0")) or float("inf")
 
 
 class Scheduler:
@@ -112,7 +119,7 @@ class Scheduler:
         deferred_waiting: deque[Sequence] = deque()
         waiting_len = len(self.waiting)
         for _ in range(waiting_len):
-            if not self.waiting or num_seqs >= self.max_num_seqs:
+            if not self.waiting or num_seqs >= self.max_num_seqs or num_seqs >= MAX_PREFILL_SEQS:
                 break
             seq = self.waiting.popleft()
             if num_batched_tokens + len(seq) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
