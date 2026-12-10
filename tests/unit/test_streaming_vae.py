@@ -392,3 +392,61 @@ def test_streaming_vae_transpose_conv_matches_full_decode_for_non_double_stride(
     streamed = torch.cat([decoder.decode_chunks(chunk, ["stream"]) for chunk in chunks], dim=-1)
 
     torch.testing.assert_close(streamed, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("slot_state", "batch_context"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_streaming_vae_opt_in_state_modes_match_per_stream_path(monkeypatch, slot_state, batch_context):
+    """NANOVLLM_SLOT_VAE and NANOVLLM_BATCH_VAE_CONTEXT give the per-stream path's output while streams
+    join with prompt contexts, leave, and get padded into batch buckets."""
+    import nanovllm_voxcpm.layers.streaming_vae as streaming_vae_module
+    from nanovllm_voxcpm.layers.audio_vae_v2 import CausalConv1d, CausalTransposeConv1d
+
+    class TinyVAE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = nn.Sequential(
+                CausalConv1d(8, 16, kernel_size=7, padding=3),
+                nn.ELU(),
+                CausalTransposeConv1d(16, 8, kernel_size=4, stride=2, padding=1),
+                nn.ELU(),
+                CausalConv1d(8, 8, kernel_size=7, dilation=3, padding=9),
+                CausalConv1d(8, 1, kernel_size=3, padding=1),
+            )
+
+        def decode(self, z):
+            return self.decoder(z)
+
+    schedule = [["a"], ["a", "b"], ["a", "b", "c"], ["b", "c"], ["b", "c", "d", "e"], ["c", "d", "e"],
+                ["c", "d", "e", "f", "g"], ["d", "f", "g"], ["f", "g"], ["g", "h"], ["h"], ["h", "i"]]
+    torch.manual_seed(0)
+    vae = TinyVAE().eval()
+    chunks = {sid: [torch.randn(8, 4) for _ in schedule] for sid in "abcdefghi"}
+    contexts = {sid: torch.randn(1, 8, 12) for sid in "abcdefghi"}
+
+    def run(slot, batch):
+        monkeypatch.setattr(streaming_vae_module, "SLOT_VAE", slot)
+        monkeypatch.setattr(streaming_vae_module, "BATCH_CONTEXT_DECODE", batch)
+        decoder = BatchedStreamingVAEDecoder(vae, CausalConv1d, CausalTransposeConv1d, max_batch_size=8)
+        outputs = {}
+        for step, active in enumerate(schedule):
+            initial = [contexts[sid] if sid not in outputs else None for sid in active]
+            out = decoder.decode_chunks(torch.stack([chunks[sid][step] for sid in active]), active, initial)
+            for sid, row in zip(active, out):
+                outputs.setdefault(sid, []).append(row.clone())
+            upcoming = set(schedule[step + 1]) if step + 1 < len(schedule) else set()
+            for sid in active:
+                if sid not in upcoming:
+                    decoder.release(sid)
+        return {sid: torch.cat(rows, dim=-1) for sid, rows in outputs.items()}
+
+    with torch.inference_mode():
+        reference = run(False, False)
+        actual = run(slot_state, batch_context)
+    for sid in reference:
+        if batch_context:  # a different batch size may round differently
+            torch.testing.assert_close(actual[sid], reference[sid], rtol=1e-5, atol=1e-6)
+        else:
+            assert torch.equal(actual[sid], reference[sid])

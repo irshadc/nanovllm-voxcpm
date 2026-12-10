@@ -256,6 +256,43 @@ def test_scheduler_respects_max_num_seqs_limit_during_prefill(tmp_path):
     assert list(s.seq_id for s in sched.waiting) == ["second"]
 
 
+def test_scheduler_max_prefill_seqs_splits_burst_into_prefill_steps(tmp_path, monkeypatch):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+
+    import nanovllm_voxcpm.engine.scheduler as scheduler_module
+    from nanovllm_voxcpm.config import Config
+    from nanovllm_voxcpm.engine.scheduler import Scheduler
+    from nanovllm_voxcpm.engine.sequence import Sequence
+
+    monkeypatch.setattr(scheduler_module, "MAX_PREFILL_SEQS", 2)
+    cfg = Config(
+        model=str(model_dir),
+        max_num_batched_tokens=4096,
+        max_num_seqs=8,
+        max_model_len=512,
+        kvcache_block_size=256,
+        num_kvcache_blocks=16,
+        tensor_parallel_size=1,
+    )
+    sched = Scheduler(cfg)
+    burst = [Sequence(f"s{i}", list(range(64)), cfg.kvcache_block_size) for i in range(5)]
+    for seq in burst:
+        sched.add(seq)
+
+    batches = []
+    while sched.waiting:
+        seqs, is_prefill = sched.schedule()
+        assert is_prefill is True
+        batches.append([s.seq_id for s in seqs])
+
+    # FIFO order kept, at most 2 per prefill step, then decode covers all 5.
+    assert batches == [["s0", "s1"], ["s2", "s3"], ["s4"]]
+    seqs, is_prefill = sched.schedule()
+    assert is_prefill is False
+    assert len(seqs) == 5
+
+
 def test_scheduler_stops_prefill_when_capacity_cannot_allocate(tmp_path, monkeypatch):
     model_dir = tmp_path / "model"
     model_dir.mkdir()
