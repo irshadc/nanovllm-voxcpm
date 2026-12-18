@@ -1,6 +1,9 @@
+import asyncio
 import base64
 import json
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -267,6 +270,24 @@ def test_generate_streams_mp3(app):
             assert resp.headers.get("content-type", "").startswith("audio/mpeg")
             data = resp.read()
             assert data
+
+
+def test_generate_reports_server_queue_time(app):
+    queue_s = 0.02
+
+    async def generate(target_text, on_started=None, **kwargs):
+        await asyncio.sleep(queue_s)
+        on_started(time.monotonic())
+        yield np.zeros((160,), dtype=np.float32)
+
+    with TestClient(app) as client:
+        client.app.state.server.generate = generate
+        with client.stream("POST", "/generate", json={"target_text": "hi"}) as resp:
+            assert resp.status_code == 200
+            match = re.fullmatch(r"queue;dur=(\d+\.\d)", resp.headers["server-timing"])
+            assert match is not None
+            assert float(match.group(1)) >= queue_s * 1000
+            assert resp.read()
 
 
 def test_generate_with_reference_latents(app):

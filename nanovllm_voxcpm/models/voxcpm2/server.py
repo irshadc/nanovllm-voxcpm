@@ -7,7 +7,7 @@ import time
 import traceback
 import uuid
 from queue import Empty
-from typing import Any, AsyncGenerator, List, Optional, cast
+from typing import Any, AsyncGenerator, Callable, List, Optional, cast
 
 import librosa
 import numpy as np
@@ -256,9 +256,13 @@ def main_loop(queue_in: mp.Queue, queue_out: mp.Queue, args, kwargs):
             if states["is_stoped"]:
                 break
 
+            step_started_at = time.monotonic()
             output = srv.step()
             for seq in output:
                 latest_waveform = seq.custom_payload.generated_waveforms[-1]
+                if len(seq.custom_payload.generated_waveforms) == 1:
+                    # First output: this step is the one that moved the request from waiting to running.
+                    queue_out.put({"type": "started", "id": seq.seq_id, "data": step_started_at})
                 queue_out.put({"type": "stream", "id": seq.seq_id, "data": latest_waveform})
                 if seq.is_finished:
                     queue_out.put({"type": "stream", "id": seq.seq_id, "data": None})
@@ -313,7 +317,7 @@ class AsyncVoxCPM2Server:
         self._init_fut: asyncio.Future[None] = self._link.bind(loop.create_future())
         ignore_unretrieved(self._init_fut)
         self.op_table: dict[str, asyncio.Future[Any]] = {}
-        self.stream_table: dict[str, asyncio.Queue[Waveform | None | StreamFailed]] = {}
+        self.stream_table: dict[str, asyncio.Queue[Waveform | float | None | StreamFailed]] = {}
         self._queue_out_async: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._queue_out_stop = threading.Event()
         self._queue_out_thread = threading.Thread(
@@ -352,7 +356,7 @@ class AsyncVoxCPM2Server:
                         self._init_fut.set_exception(RuntimeError(res.get("error", "unknown init error")))
                     continue
 
-                if res["type"] == "stream":
+                if res["type"] in ("stream", "started"):
                     if res["id"] in self.stream_table:
                         await self.stream_table[res["id"]].put(res["data"])
 
@@ -457,9 +461,10 @@ class AsyncVoxCPM2Server:
         ref_audio_latents: bytes | None = None,
         lora_name: str | None = None,
         seed: int | None = None,
+        on_started: Callable[[float], None] | None = None,
     ) -> AsyncGenerator[Waveform, None]:
         seq_id = gen_uuid()
-        stream: asyncio.Queue[Waveform | None | StreamFailed] = asyncio.Queue()
+        stream: asyncio.Queue[Waveform | float | None | StreamFailed] = asyncio.Queue()
         self.stream_table[seq_id] = stream
         # submit() only protects the add_request round trip; once the request
         # is accepted the consumer parks on the stream queue, so the worker
@@ -487,6 +492,11 @@ class AsyncVoxCPM2Server:
                 if data is None:
                     is_normal_exit = True
                     break
+                if isinstance(data, float):
+                    # time.monotonic() value at which the engine began processing the request.
+                    if on_started is not None:
+                        on_started(data)
+                    continue
                 yield data
         finally:
             self._link.release(death_handle)
@@ -605,6 +615,7 @@ class AsyncVoxCPM2ServerPool:
         ref_audio_latents: bytes | None = None,
         lora_name: str | None = None,
         seed: int | None = None,
+        on_started: Callable[[float], None] | None = None,
     ):
         if prompt_id is not None:
             if prompt_id not in self._prompt_pool:
@@ -634,6 +645,7 @@ class AsyncVoxCPM2ServerPool:
                 ref_audio_latents,
                 lora_name,
                 seed,
+                on_started,
             ):
                 yield data
         finally:

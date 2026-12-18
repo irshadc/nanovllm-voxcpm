@@ -64,6 +64,7 @@ class _FakeServer:
         ref_audio_latents=None,
         lora_name=None,
         seed=42,
+        on_started=None,
     ):
         self.generate_calls.append(
             {

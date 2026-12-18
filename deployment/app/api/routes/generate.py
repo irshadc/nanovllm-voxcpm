@@ -107,6 +107,11 @@ def _validate_generate_prompt(req: GenerateRequest) -> None:
                     "description": "Audio encoding of the stream ('mp3' or 's16le').",
                     "schema": {"type": "string"},
                 },
+                "Server-Timing": {
+                    "description": "queue;dur=<ms>: time from the request reaching the server until the engine "
+                    "began processing it.",
+                    "schema": {"type": "string"},
+                },
             },
         },
         400: {"description": "Invalid input", "model": ErrorResponse},
@@ -127,6 +132,7 @@ async def generate(
     an internal error occurs after streaming has started.
     """
 
+    received_at = time.monotonic()
     _validate_generate_prompt(req)
 
     cfg = getattr(request.app.state, "cfg", None)
@@ -198,6 +204,11 @@ async def generate(
         if "seed" not in generate_params:
             raise HTTPException(status_code=400, detail="Seed is not supported by the loaded model")
 
+    # Filled with the time.monotonic() value at which the engine began processing the request.
+    started_at: list[float] = []
+    if "on_started" in generate_params:
+        generate_kwargs["on_started"] = started_at.append
+
     stream = server.generate(**generate_kwargs)
 
     first_chunk: NDArray[np.float32] | None = None
@@ -252,12 +263,16 @@ async def generate(
         if not ttfb_recorded:
             GENERATE_TTFB_SECONDS.observe(time.perf_counter() - start_t)
 
+    headers = {
+        "X-Audio-Sample-Rate": str(sample_rate),
+        "X-Audio-Channels": str(channels),
+        "X-Audio-Encoding": audio_encoding,
+    }
+    if started_at:
+        headers["Server-Timing"] = f"queue;dur={(started_at[0] - received_at) * 1000:.1f}"
+
     return StreamingResponse(
         body(),
         media_type=media_type,
-        headers={
-            "X-Audio-Sample-Rate": str(sample_rate),
-            "X-Audio-Channels": str(channels),
-            "X-Audio-Encoding": audio_encoding,
-        },
+        headers=headers,
     )
